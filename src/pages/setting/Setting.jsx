@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import CalendarWithTimeSlots from '../../components/AvailableSlot';
 import DateSetting from '../../components/DateSetting';
 import Payment from '../../components/PaymentSetting';
 import Slots from '../../components/SlotSetting';
 import Addproduct from '../newupdate/Addproduct';
+import ShiftSetting from './ShiftSetting';
 
 // Utility for fade-in animation
 const FadeInWrapper = ({ children }) => (
@@ -37,6 +39,12 @@ const BellIcon = (props) => (
     <path d="M13.73 21a2 2 0 0 1-3.46 0" />
   </svg>
 );
+const ClockIcon = (props) => (
+  <svg {...props} xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="10" />
+    <polyline points="12 6 12 12 16 14" />
+  </svg>
+);
 
 // Define the tabs structure with icons
 const tabs = [
@@ -44,12 +52,29 @@ const tabs = [
   { id: 'security', title: 'Holidays', icon: LockIcon, component:()=>(<FadeInWrapper><DateSetting/></FadeInWrapper>)  },
   { id: 'integrations', title: 'Appointment Fees', icon: ZapIcon, component:()=>(<FadeInWrapper><Payment/></FadeInWrapper>)  },
   { id: 'notifications', title: 'Slots', icon: BellIcon, component:()=>(<FadeInWrapper><Slots/></FadeInWrapper>)  },
+  { id: 'shifts', title: 'Shifts', icon: ClockIcon, component:()=>(<FadeInWrapper><ShiftSetting/></FadeInWrapper>)  },
   { id: 'ratelist', title: 'Charges', icon: BellIcon, component:()=>(<FadeInWrapper><Addproduct/></FadeInWrapper>)  },
 ];
 
 // Main App Component
-export default function App() {
-  const [activeTab, setActiveTab] = useState(tabs[0].id);
+export default function App({ defaultTab }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabFromQuery = searchParams.get('tab');
+  const initialTab = defaultTab || (tabs.some(t => t.id === tabFromQuery) ? tabFromQuery : tabs[0].id);
+  const [activeTab, setActiveTab] = useState(initialTab);
+
+  useEffect(() => {
+    if (defaultTab && tabs.some(t => t.id === defaultTab)) {
+      setActiveTab(defaultTab);
+    } else if (tabFromQuery && tabs.some(t => t.id === tabFromQuery)) {
+      setActiveTab(tabFromQuery);
+    }
+  }, [defaultTab, tabFromQuery]);
+
+  const handleTabChange = (tabId) => {
+    setActiveTab(tabId);
+    setSearchParams({ tab: tabId });
+  };
 
   // Function to render the content based on the active tab ID
   const renderContent = () => {
@@ -122,7 +147,7 @@ export default function App() {
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => handleTabChange(tab.id)}
                   className={`
                     ${tabClasses} 
                     group 

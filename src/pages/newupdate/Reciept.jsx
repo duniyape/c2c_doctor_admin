@@ -74,10 +74,9 @@ const styles = StyleSheet.create({
     backgroundColor: "#2B32A6",
     color: "white",
     fontWeight: "bold",
-    padding: 4,
     width: 40,
     textAlign: "center",
-    padding:15
+    padding: 15
   },
   rsValue: {
     border: "1pt solid #2B32A6",

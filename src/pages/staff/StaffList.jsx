@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Plus, Search, Mail, Phone, Eye, Briefcase } from 'lucide-react';
+import { Plus, Search, Mail, Phone, Eye, Briefcase, CalendarCheck } from 'lucide-react';
+import { Link } from 'react-router-dom';
 
 const StaffList = ({ staffData, onAddClick, onViewClick }) => {
   const [searchTerm, setSearchTerm] = useState('');
@@ -26,7 +27,7 @@ const StaffList = ({ staffData, onAddClick, onViewClick }) => {
       
       </div>
 
-      {/* Search */}
+      {/* Search & Actions */}
       <div className="max-w-7xl mx-auto mb-6 flex justify-between items-center gap-4 flex-col md:flex-row">
         <div className="bg-white px-2 py-1 rounded-xl shadow-sm border border-slate-200 flex items-center max-w-md w-full">
           <div className="p-2 text-slate-400"><Search size={20} /></div>
@@ -38,9 +39,18 @@ const StaffList = ({ staffData, onAddClick, onViewClick }) => {
             onChange={(e) => setSearchTerm(e.target.value)}
           />
         </div>
+        <div className="flex items-center gap-3 w-full md:w-auto">
+          <Link
+            to="/attendance"
+            className="w-full md:w-auto bg-white hover:bg-teal-50 text-teal-700 border border-teal-300 px-4 py-2.5 rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 font-semibold text-sm"
+          >
+            <CalendarCheck size={18} />
+            <span>Staff Attendance</span>
+          </Link>
           <button onClick={onAddClick} className="w-full md:w-auto bg-teal-600 hover:bg-teal-700 text-white px-5 py-3 md:py-2.5 rounded-xl shadow-lg shadow-teal-200/50 transition-all flex items-center justify-center gap-2 font-medium">
-          <Plus size={20} /> <span className="md:hidden">Add New</span> <span className="hidden md:inline">Add New Staff</span>
-        </button>
+            <Plus size={20} /> <span className="md:hidden">Add New</span> <span className="hidden md:inline">Add New Staff</span>
+          </button>
+        </div>
       </div>
 
       {/* List Header (Desktop Only) */}

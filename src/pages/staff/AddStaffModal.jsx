@@ -2,19 +2,19 @@ import React, { useState, useEffect } from 'react';
 import { X, Save, Shield, Check, ArrowRight, User, ArrowLeft } from 'lucide-react';
 
 const PERMISSION_OPTIONS = [
-  "Setting","Staff",'Refund','Reports','Reschedule'
+  "Setting", "Staff", 'Refund', 'Reports', 'Reschedule'
 ];
 
 const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
   const [step, setStep] = useState(1); // 1 = Details, 2 = Permissions
-  
+
   // Default Empty State
   const defaultState = {
     // EmpID: "EMP" + Math.floor(1000 + Math.random() * 9000), 
     name: "", email: "", phone: "", address: "", district: "", state: "",
     role: "staff", speciality: "", experience: "", password: "", confirmPassword: "",
     doctorId: "", phonenumberID: "", accessToken: "", imageUrl: "",
-    permissions: [] 
+    permissions: []
   };
 
   const [formData, setFormData] = useState(defaultState);
@@ -24,7 +24,7 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
     if (isOpen) {
       setStep(1); // Always start at Step 1
       if (initialData) {
-        setFormData({ ...initialData, password: "", confirmPassword: "" });
+        setFormData({ ...initialData });
       } else {
         setFormData(defaultState);
       }
@@ -42,7 +42,7 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
       const exists = prev.permissions.includes(perm);
       return {
         ...prev,
-        permissions: exists 
+        permissions: exists
           ? prev.permissions.filter(p => p !== perm)
           : [...prev.permissions, perm]
       };
@@ -68,7 +68,7 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in fade-in zoom-in duration-200">
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
-        
+
         {/* --- Header & Stepper --- */}
         <div className="flex flex-col border-b border-slate-100 bg-slate-50/50">
           <div className="flex justify-between items-center p-6 pb-2">
@@ -87,8 +87,8 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
 
           {/* Progress Bar */}
           <div className="w-full h-1 bg-slate-200 mt-2">
-            <div 
-              className="h-full bg-teal-600 transition-all duration-300 ease-in-out" 
+            <div
+              className="h-full bg-teal-600 transition-all duration-300 ease-in-out"
               style={{ width: step === 1 ? '50%' : '100%' }}
             ></div>
           </div>
@@ -96,7 +96,7 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
 
         {/* --- Body Content --- */}
         <div className="overflow-y-auto p-6 flex-1 bg-white">
-          
+
           {/* STEP 1: FORM DETAILS */}
           {step === 1 && (
             <div className="space-y-6 animate-in slide-in-from-left-4 duration-300">
@@ -142,9 +142,9 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
                 {PERMISSION_OPTIONS.map(perm => {
                   const isSelected = formData.permissions.includes(perm);
                   return (
-                    <div 
-                      key={perm} 
-                      onClick={() => togglePermission(perm)} 
+                    <div
+                      key={perm}
+                      onClick={() => togglePermission(perm)}
                       className={`
                         cursor-pointer p-4 rounded-xl border-2 flex items-center gap-3 transition-all duration-200 select-none
                         ${isSelected ? 'bg-teal-600 border-teal-600 shadow-lg shadow-teal-200' : 'bg-white border-slate-100 hover:border-teal-300 hover:bg-slate-50'}
@@ -154,7 +154,7 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
                         w-6 h-6 rounded-lg flex items-center justify-center transition-colors 
                         ${isSelected ? 'bg-white text-teal-600' : 'bg-slate-200 text-slate-400'}
                       `}>
-                        <Check size={14} strokeWidth={4}/>
+                        <Check size={14} strokeWidth={4} />
                       </div>
                       <span className={`text-sm font-medium ${isSelected ? 'text-white' : 'text-slate-600'}`}>
                         {perm}
@@ -170,30 +170,30 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
 
         {/* --- Footer Actions --- */}
         <div className="p-4 border-t border-slate-100 bg-slate-50/50 flex justify-between items-center">
-          
+
           {/* Back Button */}
           {step === 2 ? (
-            <button 
-              onClick={() => setStep(1)} 
+            <button
+              onClick={() => setStep(1)}
               className="px-4 py-2 text-slate-500 hover:bg-slate-200 hover:text-slate-700 font-medium rounded-xl transition-all flex items-center gap-2"
             >
               <ArrowLeft size={18} /> Back to Details
             </button>
           ) : (
-             <button onClick={onClose} className="px-4 py-2 text-slate-500 hover:bg-slate-200 rounded-xl transition-colors">Cancel</button>
+            <button onClick={onClose} className="px-4 py-2 text-slate-500 hover:bg-slate-200 rounded-xl transition-colors">Cancel</button>
           )}
 
           {/* Action Button */}
           {step === 1 ? (
-            <button 
-              onClick={handleNext} 
+            <button
+              onClick={handleNext}
               className="px-8 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-medium rounded-xl shadow-lg transition-all flex items-center gap-2"
             >
               Next Step <ArrowRight size={18} />
             </button>
           ) : (
-            <button 
-              onClick={handleSubmit} 
+            <button
+              onClick={handleSubmit}
               className="px-8 py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-medium rounded-xl shadow-lg shadow-teal-200 transition-all flex items-center gap-2"
             >
               <Save size={18} /> Save & Finish
@@ -209,13 +209,13 @@ const AddStaffModal = ({ isOpen, onClose, onSave, initialData }) => {
 const InputGroup = ({ label, name, type = "text", value, onChange, placeholder }) => (
   <div className="flex flex-col gap-1">
     <label className="text-xs font-semibold text-slate-500">{label}</label>
-    <input 
-      type={type} 
-      name={name} 
-      value={value || ""} 
-      onChange={onChange} 
-      placeholder={placeholder} 
-      className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 outline-none focus:ring-2 focus:ring-teal-500 transition-all placeholder:text-slate-300" 
+    <input
+      type={type}
+      name={name}
+      value={value || ""}
+      onChange={onChange}
+      placeholder={placeholder}
+      className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 outline-none focus:ring-2 focus:ring-teal-500 transition-all placeholder:text-slate-300"
     />
   </div>
 );

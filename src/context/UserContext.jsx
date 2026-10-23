@@ -21,7 +21,7 @@ export const UserProvider = ({ children }) => {
                 navigate("/login");
                 return;
             }
-            const allPermissions = ["Setting","Staff",'Refund','Reports','Reschedule','OPD',"Receipt",'Dashboard'];
+            const allPermissions = ["Setting","Staff",'Refund','Reports','Reschedule','OPD',"Receipt",'Dashboard', 'Attendance'];
 
             if (role === "doctor") {
                 setUser({ permissions: allPermissions }); // Doctor has full access
