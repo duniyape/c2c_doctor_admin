@@ -86,15 +86,7 @@ const getShiftDuration = (startStr, endStr) => {
 
   const hours = Math.floor(diff / 60);
   const mins = diff % 60;
-
-  let text = '';
-  if (hours > 0 && mins > 0) {
-    text = `${hours}h ${mins}m`;
-  } else if (hours > 0) {
-    text = `${hours} hr${hours > 1 ? 's' : ''}`;
-  } else {
-    text = `${mins} mins`;
-  }
+  const text = `${String(hours).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
 
   return { durationText: text, minutes: diff, isOvernight };
 };
@@ -446,7 +438,9 @@ export default function ShiftSetting() {
       }
     });
 
-    const totalHours = (totalMinutes / 60).toFixed(1);
+    const hrs = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    const totalHours = `${String(hrs).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
 
     return { total, active, inactive, totalHours };
   }, [shifts]);
@@ -545,8 +539,8 @@ export default function ShiftSetting() {
         <div className="bg-white rounded-xl p-4 border border-gray-200/80 shadow-xs flex items-center justify-between">
           <div>
             <p className="text-xs font-medium text-gray-500 uppercase tracking-wider">Active Hours</p>
-            <p className="text-2xl font-bold text-teal-600 mt-1">
-              {stats.totalHours} <span className="text-xs font-normal text-gray-500">hrs/day</span>
+            <p className="text-xl font-bold text-teal-600 mt-1">
+              {stats.totalHours} <span className="text-xs font-normal text-gray-500">/ day</span>
             </p>
           </div>
           <div className="w-10 h-10 rounded-lg bg-teal-50 text-teal-600 flex items-center justify-center">

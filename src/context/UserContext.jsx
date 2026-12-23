@@ -6,6 +6,19 @@ import { useNavigate } from "react-router";
 // Create context
 const UserContext = createContext(null);
 
+const DOCTOR_PERMISSIONS = [
+    "Setting",
+    "Staff",
+    "Refund",
+    "Reports",
+    "Reschedule",
+    "OPD",
+    "Receipt",
+    "Dashboard",
+    "Attendance",
+    "Salary"
+];
+
 // Provider component
 export const UserProvider = ({ children }) => {
     const [user, setUser] = useState(null);
@@ -21,10 +34,9 @@ export const UserProvider = ({ children }) => {
                 navigate("/login");
                 return;
             }
-            const allPermissions = ["Setting","Staff",'Refund','Reports','Reschedule','OPD',"Receipt",'Dashboard', 'Attendance'];
 
             if (role === "doctor") {
-                setUser({ permissions: allPermissions }); // Doctor has full access
+                setUser({ permissions: DOCTOR_PERMISSIONS }); // Doctor has full access
                 console.log("Doctor role detected");
             } else {
                 try {

@@ -31,8 +31,12 @@ import {
   User,
   Building2,
   MessageCircle,
-  ShieldCheck
+  ShieldCheck,
+  IndianRupee,
+  Moon,
+  Edit3,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import Swal from 'sweetalert2';
 import dayjs from 'dayjs';
 import * as XLSX from 'xlsx';
@@ -42,6 +46,7 @@ import {
   fetchStaffMembers,
   checkInStaff,
   checkOutStaff,
+  updateAttendanceRecord,
   fetchDailyAttendance,
   fetchStaffAttendanceHistory,
   applyForLeave,
@@ -50,6 +55,8 @@ import {
   fetchMonthlyAttendanceSummary,
   fetchAllDoctorLeaveRequests
 } from '../../api/attendanceApi';
+import { fetchDoctorShifts } from '../../api/shiftApi';
+import MarkAttendanceModal from './MarkAttendanceModal';
 
 /**
  * Format ISO datetime string to 12-hour format e.g. "09:15 AM"
@@ -61,24 +68,98 @@ const formatTime = (isoStr) => {
 };
 
 /**
- * Calculate duration between check_in and check_out (or current time if still checked in)
+ * Format ISO datetime or YYYY-MM-DD to short date e.g. "17 Nov"
+ */
+const formatShortDate = (dateOrIso) => {
+  if (!dateOrIso) return '';
+  const d = dayjs(dateOrIso);
+  return d.isValid() ? d.format('DD MMM') : '';
+};
+
+/**
+ * Extract YYYY-MM-DD calendar date from check_in ISO string (fallback to record.date)
+ */
+const getRecordCheckInDate = (record) => {
+  if (!record) return null;
+  if (record.check_in) {
+    const d = dayjs(record.check_in);
+    if (d.isValid()) return d.format('YYYY-MM-DD');
+  }
+  return record.date || null;
+};
+
+/**
+ * Extract YYYY-MM-DD calendar date from check_out ISO string
+ */
+const getRecordCheckOutDate = (record) => {
+  if (!record || !record.check_out) return null;
+  const d = dayjs(record.check_out);
+  return d.isValid() ? d.format('YYYY-MM-DD') : null;
+};
+
+/**
+ * Determine whether an attendance record spans across different calendar dates (overnight shift)
+ */
+const isOvernightRecord = (record, referenceDate = null) => {
+  if (!record || !record.check_in) return false;
+  const inDate = getRecordCheckInDate(record);
+  const outDate = getRecordCheckOutDate(record);
+  if (inDate && outDate) {
+    return outDate !== inDate;
+  }
+  if (record._isOvernightCarryover || record.is_overnight) {
+    return true;
+  }
+  if (inDate && !outDate) {
+    const compareDate = referenceDate || dayjs().format('YYYY-MM-DD');
+    return inDate < compareDate;
+  }
+  return false;
+};
+
+/**
+ * Format total minutes into zero-padded "00h 00m" format (e.g. 510 -> "08h 30m", 0 -> "00h 00m")
+ */
+const formatDurationFromMinutes = (totalMinutes) => {
+  const safeMins = Math.max(0, Math.round(Number(totalMinutes) || 0));
+  const hrs = Math.floor(safeMins / 60);
+  const mins = safeMins % 60;
+  return `${String(hrs).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
+};
+
+/**
+ * Format decimal hours into zero-padded "00h 00m" format (e.g. 8.5 -> "08h 30m", 0 -> "00h 00m")
+ */
+const formatDecimalHours = (decimalHours) => {
+  const num = Number(decimalHours);
+  if (isNaN(num) || num <= 0) return '00h 00m';
+  return formatDurationFromMinutes(Math.round(num * 60));
+};
+
+/**
+ * Calculate duration between check_in and check_out (supports overnight shifts across different dates)
  */
 const computeWorkingHours = (checkInIso, checkOutIso) => {
-  if (!checkInIso) return { text: '--', hours: 0, isActive: false };
+  if (!checkInIso) return { text: '--', hours: 0, minutes: 0, isActive: false, isOvernight: false };
 
   const start = dayjs(checkInIso);
-  const end = checkOutIso ? dayjs(checkOutIso) : dayjs();
+  let end = checkOutIso ? dayjs(checkOutIso) : dayjs();
 
-  if (!start.isValid() || !end.isValid()) return { text: '--', hours: 0, isActive: false };
+  if (!start.isValid() || !end.isValid()) {
+    return { text: '--', hours: 0, minutes: 0, isActive: false, isOvernight: false };
+  }
+
+  // Handle overnight wrap-around if time-only or end precedes start
+  if (checkOutIso && end.isBefore(start)) {
+    end = end.add(1, 'day');
+  }
 
   const diffMinutes = Math.max(0, end.diff(start, 'minute'));
-  const hours = Math.floor(diffMinutes / 60);
-  const mins = diffMinutes % 60;
-
-  const text = hours > 0 ? `${hours}h ${mins}m` : `${mins} mins`;
+  const text = formatDurationFromMinutes(diffMinutes);
   const decimalHours = parseFloat((diffMinutes / 60).toFixed(2));
+  const isOvernight = start.format('YYYY-MM-DD') !== end.format('YYYY-MM-DD');
 
-  return { text, hours: decimalHours, isActive: !checkOutIso };
+  return { text, hours: decimalHours, minutes: diffMinutes, isActive: !checkOutIso, isOvernight };
 };
 
 export default function AttendanceManagement() {
@@ -91,10 +172,22 @@ export default function AttendanceManagement() {
   // Data states
   const [staffList, setStaffList] = useState([]);
   const [dailyRecords, setDailyRecords] = useState([]);
+  const [prevDayRecords, setPrevDayRecords] = useState([]);
+  const [shifts, setShifts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState(null);
   const [error, setError] = useState(null);
+
+  // Admin Date-Time Attendance Modal State (Mark Check-In / Check-Out / Edit)
+  const [attendanceModal, setAttendanceModal] = useState({
+    isOpen: false,
+    mode: 'mark', // 'mark' | 'checkout' | 'edit'
+    staff: null,
+    record: null,
+    defaultDate: null,
+  });
+  const [modalSubmitting, setModalSubmitting] = useState(false);
 
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
@@ -216,11 +309,13 @@ export default function AttendanceManagement() {
 
     try {
       const isToday = selectedDate === dayjs().format('YYYY-MM-DD');
+      const prevDate = dayjs(selectedDate).subtract(1, 'day').format('YYYY-MM-DD');
       const currentStaff = staffListRef.current;
 
-      const [staffData, attendanceData] = await Promise.all([
+      const [staffData, attendanceData, prevAttendanceData] = await Promise.all([
         isRefresh || currentStaff.length === 0 ? fetchStaffMembers(doctorId) : Promise.resolve(currentStaff),
         fetchDailyAttendance(doctorId, selectedDate),
+        fetchDailyAttendance(doctorId, prevDate).catch(() => null),
       ]);
 
       if (Array.isArray(staffData) && staffData.length > 0) {
@@ -235,6 +330,13 @@ export default function AttendanceManagement() {
         fetchedDaily = attendanceData;
       }
 
+      let fetchedPrevDaily = [];
+      if (prevAttendanceData && prevAttendanceData.success && Array.isArray(prevAttendanceData.data)) {
+        fetchedPrevDaily = prevAttendanceData.data;
+      } else if (Array.isArray(prevAttendanceData)) {
+        fetchedPrevDaily = prevAttendanceData;
+      }
+
       // If fetchedDaily is empty but it's today and staffData has attendance records from staff-list
       if (fetchedDaily.length === 0 && isToday && Array.isArray(staffData)) {
         const embeddedRecords = staffData
@@ -244,7 +346,7 @@ export default function AttendanceManagement() {
             staff_id: s._id,
             staff_name: s.name,
             doctor_id: doctorId,
-            date: selectedDate,
+            date: s.check_in ? dayjs(s.check_in).format('YYYY-MM-DD') : selectedDate,
             check_in: s.check_in,
             check_out: s.check_out,
             status: s.attendance_status || 'present',
@@ -256,6 +358,7 @@ export default function AttendanceManagement() {
       }
 
       setDailyRecords(fetchedDaily);
+      setPrevDayRecords(fetchedPrevDaily);
     } catch (err) {
       console.error('Failed to load daily attendance data:', err);
       setError(err.response?.data?.message || err.message || 'Error loading attendance data');
@@ -268,6 +371,18 @@ export default function AttendanceManagement() {
   useEffect(() => {
     loadDailyData();
   }, [loadDailyData]);
+
+  // Fetch doctor shifts once for shift selector in Admin Attendance Modal
+  useEffect(() => {
+    if (!doctorId) return;
+    fetchDoctorShifts(doctorId)
+      .then((res) => {
+        if (Array.isArray(res)) setShifts(res);
+        else if (res && Array.isArray(res.data)) setShifts(res.data);
+        else if (res && Array.isArray(res.shifts)) setShifts(res.shifts);
+      })
+      .catch((err) => console.warn('Could not fetch shifts:', err?.message));
+  }, [doctorId]);
 
   // 2. Fetch All Leaves & Duty Requests
   const loadAllLeaveRequests = useCallback(async () => {
@@ -371,32 +486,126 @@ export default function AttendanceManagement() {
     }
   }, [activeTab, loadMonthlySummaries]);
 
-  // Map of daily records keyed by staff_id
-  const staffAttendanceMap = useMemo(() => {
+  // Active overnight shifts from previous day (checked in yesterday evening, not yet checked out)
+  const activeOvernightMap = useMemo(() => {
     const map = {};
+    const todayStaffIds = new Set(dailyRecords.map((r) => r.staff_id).filter(Boolean));
+    prevDayRecords.forEach((rec) => {
+      if (rec.staff_id && rec.check_in && !rec.check_out && !todayStaffIds.has(rec.staff_id)) {
+        map[rec.staff_id] = {
+          ...rec,
+          _isOvernightCarryover: true,
+        };
+      }
+    });
+    // Also detect any open overnight shift embedded directly inside dailyRecords with an earlier check-in date
     dailyRecords.forEach((rec) => {
-      if (rec.staff_id) {
-        map[rec.staff_id] = rec;
+      if (rec.staff_id && rec.check_in && !rec.check_out) {
+        const inDate = getRecordCheckInDate(rec);
+        if (inDate && inDate < selectedDate) {
+          map[rec.staff_id] = {
+            ...rec,
+            _isOvernightCarryover: true,
+          };
+        }
       }
     });
     return map;
-  }, [dailyRecords]);
+  }, [dailyRecords, prevDayRecords, selectedDate]);
 
-  // Filtered staff list for Daily Tab
+  // Previous day's overnight shifts that ALREADY checked out on selectedDate morning
+  const completedOvernightTodayMap = useMemo(() => {
+    const map = {};
+    prevDayRecords.forEach((rec) => {
+      if (rec.staff_id && rec.check_in && rec.check_out) {
+        const outDate = getRecordCheckOutDate(rec);
+        if (outDate === selectedDate) {
+          map[rec.staff_id] = rec;
+        }
+      }
+    });
+    return map;
+  }, [prevDayRecords, selectedDate]);
+
+  // List of active overnight staff (for the overnight alert banner)
+  const activeOvernightList = useMemo(() => {
+    return Object.values(activeOvernightMap).map((rec) => {
+      const staff = staffList.find((s) => getStaffId(s) === rec.staff_id);
+      return {
+        record: rec,
+        staff: staff || { _id: rec.staff_id, name: rec.staff_name || 'Staff', role: 'staff' },
+      };
+    });
+  }, [activeOvernightMap, staffList]);
+
+  // Map of daily records grouped as an array per staff_id (supports multiple shifts on the same day)
+  const staffRecordsMap = useMemo(() => {
+    const map = {};
+    dailyRecords.forEach((rec) => {
+      if (rec.staff_id) {
+        if (!map[rec.staff_id]) map[rec.staff_id] = [];
+        const inDate = getRecordCheckInDate(rec);
+        const item =
+          inDate && inDate < selectedDate && !rec.check_out
+            ? { ...rec, _isOvernightCarryover: true }
+            : rec;
+        map[rec.staff_id].push(item);
+      }
+    });
+
+    // Merge open overnight shifts from previous day so staff can be checked out on today's view
+    Object.entries(activeOvernightMap).forEach(([sId, rec]) => {
+      if (!map[sId]) {
+        map[sId] = [rec];
+      } else {
+        const alreadyIn = map[sId].some((r) => r._id === rec._id);
+        if (!alreadyIn) {
+          map[sId].unshift(rec);
+        }
+      }
+    });
+
+    // Sort records chronologically by check-in time for each staff member
+    Object.keys(map).forEach((sId) => {
+      map[sId].sort((a, b) => new Date(a.check_in || a.date) - new Date(b.check_in || b.date));
+    });
+
+    return map;
+  }, [dailyRecords, activeOvernightMap, selectedDate]);
+
+  // Primary record map for fast single-record lookups (prefers active open shift, else latest completed shift)
+  const staffAttendanceMap = useMemo(() => {
+    const map = {};
+    Object.entries(staffRecordsMap).forEach(([sId, records]) => {
+      if (!records || records.length === 0) return;
+      const active = records.find((r) => !r.check_out);
+      if (active) {
+        map[sId] = active;
+      } else {
+        map[sId] = records[records.length - 1];
+      }
+    });
+    return map;
+  }, [staffRecordsMap]);
+
+  // Filtered staff list for Daily Tab (accurately handles multiple shifts)
   const filteredStaff = useMemo(() => {
     return staffList.filter((staff) => {
       const sId = getStaffId(staff);
-      const record = staffAttendanceMap[sId];
+      const records = staffRecordsMap[sId] || [];
+      const hasActive = records.some((r) => !r.check_out);
+      const isCompleted = records.length > 0 && !hasActive;
+      const isNotCheckedIn = records.length === 0;
 
       // Filter by status mode
       if (filterMode === 'on_duty') {
-        if (!record || record.check_out) return false;
+        if (!hasActive) return false;
       } else if (filterMode === 'completed') {
-        if (!record || !record.check_out) return false;
+        if (!isCompleted) return false;
       } else if (filterMode === 'not_checked_in') {
-        if (record) return false;
+        if (!isNotCheckedIn) return false;
       } else if (filterMode === 'checked_in') {
-        if (!record) return false;
+        if (isNotCheckedIn) return false;
       }
 
       // Search query
@@ -410,29 +619,41 @@ export default function AttendanceManagement() {
 
       return true;
     });
-  }, [staffList, staffAttendanceMap, filterMode, searchQuery]);
+  }, [staffList, staffRecordsMap, filterMode, searchQuery]);
 
-  // Daily Statistics
+  // Daily Statistics (sums working duration from all shifts for each staff)
   const dailyStats = useMemo(() => {
     const total = staffList.length;
     let onDuty = 0;
     let completed = 0;
     let notCheckedIn = 0;
-    let totalLoggedHours = 0;
+    let totalLoggedMinutes = 0;
+    let totalShiftsCompleted = 0;
 
     staffList.forEach((staff) => {
       const sId = getStaffId(staff);
-      const record = staffAttendanceMap[sId];
-      if (!record) {
+      const records = staffRecordsMap[sId] || [];
+
+      if (records.length === 0) {
         notCheckedIn++;
-      } else if (!record.check_out) {
-        onDuty++;
-        const { hours } = computeWorkingHours(record.check_in, null);
-        totalLoggedHours += hours;
       } else {
-        completed++;
-        const { hours } = computeWorkingHours(record.check_in, record.check_out);
-        totalLoggedHours += hours;
+        const hasActive = records.some((r) => !r.check_out);
+        if (hasActive) {
+          onDuty++;
+        } else {
+          completed++;
+        }
+
+        records.forEach((rec) => {
+          if (!rec.check_out) {
+            const { minutes } = computeWorkingHours(rec.check_in, null);
+            totalLoggedMinutes += minutes;
+          } else {
+            const { minutes } = computeWorkingHours(rec.check_in, rec.check_out);
+            totalLoggedMinutes += minutes;
+            totalShiftsCompleted++;
+          }
+        });
       }
     });
 
@@ -446,147 +667,236 @@ export default function AttendanceManagement() {
       notCheckedIn,
       checkedInTotal,
       attendanceRate,
-      totalHours: totalLoggedHours.toFixed(1),
+      totalHours: formatDurationFromMinutes(totalLoggedMinutes),
+      totalShiftsCompleted,
     };
-  }, [staffList, staffAttendanceMap]);
+  }, [staffList, staffRecordsMap]);
 
-  // 4. CHECK IN HANDLER
-  const handleCheckIn = async (staff, defaultRemarks = '') => {
+  // 4. OPEN ADMIN ATTENDANCE MODAL HELPERS (Mark / Check-Out / Edit)
+  const openMarkAttendanceModal = (staff, customDate = null) => {
     const sId = getStaffId(staff);
     if (!sId) {
       Swal.fire('Error', 'Staff ID is missing for this employee', 'error');
       return;
     }
 
-    setActionLoadingId(sId);
-    try {
-      const res = await checkInStaff({
-        doctor_id: doctorId,
-        staff_id: sId,
-        remarks: defaultRemarks,
-      });
+    const existingRecords = staffRecordsMap[sId] || [];
+    const openShift =
+      existingRecords.find((r) => !r.check_out) || (!customDate ? activeOvernightMap[sId] : null);
 
-      if (res && res.success) {
-        const item = res.data || res;
-        const recordId = item._id || item.attendance_id || Date.now().toString();
-
-        Swal.fire({
-          icon: 'success',
-          title: 'Check-In Recorded',
-          text: `${staff.name || 'Staff'} checked in at ${formatTime(item.check_in)}`,
-          timer: 1800,
-          showConfirmButton: false,
-          toast: true,
-          position: 'top-end',
-        });
-
-        // Optimistically update daily records
-        setDailyRecords((prev) => {
-          const filtered = prev.filter((r) => r.staff_id !== sId);
-          return [
-            ...filtered,
-            {
-              _id: recordId,
-              doctor_id: doctorId,
-              staff_id: sId,
-              staff_name: item.staff_name || staff.name,
-              date: item.date || selectedDate,
-              check_in: item.check_in,
-              check_out: null,
-              status: item.status || 'present',
-              remarks: defaultRemarks || item.remarks || '',
-              working_hours: item.working_hours,
-            },
-          ];
-        });
-      }
-    } catch (err) {
-      console.error('Check-in error:', err);
-      const isAlready = err.response?.status === 409;
+    // If staff still has an active shift open without check-out, prompt to check out first
+    if (openShift) {
       Swal.fire({
-        icon: isAlready ? 'info' : 'error',
-        title: isAlready ? 'Already Checked In' : 'Check-In Failed',
-        text: err.response?.data?.message || err.message || 'Unable to record check-in',
+        icon: 'warning',
+        title: 'Active Shift in Progress',
+        text: `${staff.name || 'This staff member'} is currently checked in for ${openShift.shift_name ? `shift "${openShift.shift_name}"` : 'a shift'
+          } from ${formatShortDate(openShift.check_in || openShift.date)} (${formatTime(
+            openShift.check_in
+          )}). Please Check Out this active shift before starting a new shift.`,
+        showCancelButton: true,
+        confirmButtonText: 'Check Out Active Shift',
+        confirmButtonColor: '#4f46e5',
+        cancelButtonText: 'Cancel',
+      }).then((res) => {
+        if (res.isConfirmed) {
+          openCheckOutModal(staff, openShift);
+        }
+      });
+      return;
+    }
+
+    // Check if staff has already attended all configured clinic shifts today
+    const attendedShiftIds = new Set(existingRecords.map((r) => r.shift_id).filter(Boolean));
+    const availableShifts = shifts.filter((s) => !attendedShiftIds.has(s._id));
+    if (shifts.length > 0 && availableShifts.length === 0) {
+      Swal.fire({
+        icon: 'info',
+        title: 'All Shifts Completed',
+        text: `${staff.name || 'This staff member'} has already completed all configured clinic shifts (${shifts.length}) on this date.`,
         confirmButtonColor: '#059669',
       });
-    } finally {
-      setActionLoadingId(null);
+      return;
     }
+
+    setAttendanceModal({
+      isOpen: true,
+      mode: 'mark',
+      staff,
+      record: null,
+      defaultDate: customDate || selectedDate,
+      existingRecords,
+    });
   };
 
-  // 5. CHECK OUT HANDLER
-  const handleCheckOut = async (staff, record) => {
+  const openCheckOutModal = (staff, record) => {
     if (!record || !record._id) {
       Swal.fire('Error', 'Attendance record not found to check out.', 'error');
       return;
     }
 
+    setAttendanceModal({
+      isOpen: true,
+      mode: 'checkout',
+      staff,
+      record,
+      defaultDate: selectedDate,
+    });
+  };
+
+  const openEditAttendanceModal = (staff, record) => {
+    if (!record || !record._id) {
+      Swal.fire('Error', 'Attendance record not found to edit.', 'error');
+      return;
+    }
+
+    setAttendanceModal({
+      isOpen: true,
+      mode: 'edit',
+      staff,
+      record,
+      defaultDate: record.date || selectedDate,
+    });
+  };
+
+  const closeAttendanceModal = () => {
+    if (modalSubmitting) return;
+    setAttendanceModal({
+      isOpen: false,
+      mode: 'mark',
+      staff: null,
+      record: null,
+      defaultDate: null,
+    });
+  };
+
+  // 5. UNIFIED SUBMIT HANDLER FOR ADMIN DATE-TIME ATTENDANCE MODAL
+  const handleAttendanceModalSubmit = async ({ mode, staff, record, payload }) => {
     const sId = getStaffId(staff);
+    if (!sId) return;
+
+    setModalSubmitting(true);
     setActionLoadingId(sId);
 
     try {
-      const res = await checkOutStaff(record._id);
-
-      if (res && res.success) {
-        const item = res.data || res;
-
-        Swal.fire({
-          icon: 'success',
-          title: 'Check-Out Recorded',
-          text: `${staff.name || 'Staff'} checked out at ${formatTime(item.check_out)}`,
-          timer: 1800,
-          showConfirmButton: false,
-          toast: true,
-          position: 'top-end',
+      if (mode === 'mark') {
+        const res = await checkInStaff({
+          doctor_id: doctorId,
+          staff_id: sId,
+          check_in: payload.check_in,
+          check_out: payload.check_out,
+          shift_id: payload.shift_id,
+          remarks: payload.remarks,
         });
 
-        // Update record with check_out and working_hours
-        setDailyRecords((prev) =>
-          prev.map((r) =>
-            r._id === record._id
-              ? {
-                  ...r,
-                  check_out: item.check_out,
-                  working_hours: item.working_hours,
-                }
-              : r
-          )
-        );
+        if (res && res.success) {
+          const item = res.data || res;
+          const isOvernight = Boolean(item.is_overnight || isOvernightRecord(item));
+          const hasOut = Boolean(item.check_out);
+          const duration = hasOut ? computeWorkingHours(item.check_in, item.check_out) : null;
+
+          Swal.fire({
+            icon: 'success',
+            title: hasOut
+              ? isOvernight
+                ? 'Overnight Attendance Saved'
+                : 'Attendance Saved'
+              : 'Check-In Recorded',
+            text: hasOut
+              ? `${staff.name || 'Staff'}: ${formatShortDate(item.check_in)} ${formatTime(item.check_in)} → ${formatShortDate(item.check_out)} ${formatTime(item.check_out)} (${duration?.text || '--'})`
+              : `${staff.name || 'Staff'} checked in at ${formatTime(item.check_in)} (${formatShortDate(item.check_in)})`,
+            timer: 2800,
+            showConfirmButton: false,
+            toast: true,
+            position: 'top-end',
+          });
+
+          setAttendanceModal({ isOpen: false, mode: 'mark', staff: null, record: null, defaultDate: null });
+          await loadDailyData(true);
+          if (selectedStaffForHistory && getStaffId(selectedStaffForHistory) === sId) {
+            handleOpenStaffHistory(selectedStaffForHistory);
+          }
+        }
+      } else if (mode === 'checkout') {
+        const res = await checkOutStaff(record._id, {
+          check_out: payload.check_out,
+          remarks: payload.remarks,
+        });
+
+        if (res && res.success) {
+          const item = res.data || res;
+          const checkOutTime = item.check_out || payload.check_out;
+          const duration = computeWorkingHours(record.check_in, checkOutTime);
+          const inDate = getRecordCheckInDate(record);
+          const outDate = dayjs(checkOutTime).format('YYYY-MM-DD');
+          const crossedMidnight = Boolean(item.is_overnight || (inDate && outDate && inDate !== outDate));
+
+          Swal.fire({
+            icon: 'success',
+            title: crossedMidnight ? 'Overnight Check-Out Recorded' : 'Check-Out Recorded',
+            text: crossedMidnight
+              ? `${staff.name || 'Staff'} checked out at ${formatTime(checkOutTime)} (${formatShortDate(outDate)}) • Shift from ${formatShortDate(inDate)} • Total: ${duration.text}`
+              : `${staff.name || 'Staff'} checked out at ${formatTime(checkOutTime)} • Total: ${duration.text}`,
+            timer: 3000,
+            showConfirmButton: false,
+            toast: true,
+            position: 'top-end',
+          });
+
+          setAttendanceModal({ isOpen: false, mode: 'mark', staff: null, record: null, defaultDate: null });
+          await loadDailyData(true);
+          if (selectedStaffForHistory && getStaffId(selectedStaffForHistory) === sId) {
+            handleOpenStaffHistory(selectedStaffForHistory);
+          }
+        }
+      } else if (mode === 'edit') {
+        const res = await updateAttendanceRecord(record._id, {
+          check_in: payload.check_in,
+          check_out: payload.check_out,
+          shift_id: payload.shift_id,
+          remarks: payload.remarks,
+        });
+
+        if (res && res.success) {
+          const item = res.data || res;
+          const duration = item.check_out ? computeWorkingHours(item.check_in, item.check_out) : null;
+
+          Swal.fire({
+            icon: 'success',
+            title: 'Attendance Updated',
+            text: item.check_out
+              ? `${staff.name || 'Staff'} updated • ${formatTime(item.check_in)} → ${formatTime(item.check_out)} (${duration?.text || '--'})`
+              : `${staff.name || 'Staff'} check-in updated to ${formatTime(item.check_in)}`,
+            timer: 2600,
+            showConfirmButton: false,
+            toast: true,
+            position: 'top-end',
+          });
+
+          setAttendanceModal({ isOpen: false, mode: 'mark', staff: null, record: null, defaultDate: null });
+          await loadDailyData(true);
+          if (selectedStaffForHistory && getStaffId(selectedStaffForHistory) === sId) {
+            handleOpenStaffHistory(selectedStaffForHistory);
+          }
+        }
       }
     } catch (err) {
-      console.error('Check-out error:', err);
+      console.error('Attendance save error:', err);
+      const isConflict = err.response?.status === 409;
       Swal.fire({
-        icon: 'error',
-        title: 'Check-Out Failed',
-        text: err.response?.data?.message || err.message || 'Unable to record check-out',
+        icon: isConflict ? 'info' : 'error',
+        title: isConflict ? 'Attendance Already Exists' : 'Action Failed',
+        text: err.response?.data?.message || err.response?.data?.error || err.message || 'Unable to save attendance',
         confirmButtonColor: '#059669',
       });
     } finally {
+      setModalSubmitting(false);
       setActionLoadingId(null);
-    }
-  };
-
-  // 6. Check In with Custom Remarks
-  const handleCheckInWithRemarks = async (staff) => {
-    const { value: remarks } = await Swal.fire({
-      title: `Check In ${staff.name}`,
-      input: 'text',
-      inputLabel: 'Notes or Shift Remarks (Optional)',
-      inputPlaceholder: 'e.g., Morning Shift, Covering OPD, Arrived on time',
-      showCancelButton: true,
-      confirmButtonText: 'Confirm Check-In',
-      confirmButtonColor: '#059669',
-      cancelButtonColor: '#6b7280',
-    });
-
-    if (remarks !== undefined) {
-      handleCheckIn(staff, remarks);
     }
   };
 
   // 7. Bulk Check-In Remaining Staff
   const handleBulkCheckIn = async () => {
-    const notChecked = staffList.filter((s) => !staffAttendanceMap[getStaffId(s)]);
+    const notChecked = staffList.filter((s) => (staffRecordsMap[getStaffId(s)] || []).length === 0);
     if (notChecked.length === 0) {
       Swal.fire('All Checked In', 'All staff members are already checked in for today.', 'info');
       return;
@@ -603,13 +913,17 @@ export default function AttendanceManagement() {
     });
 
     if (result.isConfirmed) {
+      const isToday = selectedDate === dayjs().format('YYYY-MM-DD');
       let count = 0;
       for (const staff of notChecked) {
         try {
           const sId = getStaffId(staff);
+          const shiftIdToUse = staff.shift_id || (shifts.length > 0 ? shifts[0]._id : null);
           await checkInStaff({
             doctor_id: doctorId,
             staff_id: sId,
+            check_in: isToday ? null : `${selectedDate}T09:00:00+05:30`,
+            shift_id: shiftIdToUse,
             remarks: 'Marked via bulk check-in',
           });
           count++;
@@ -680,9 +994,8 @@ export default function AttendanceManagement() {
 
     const { value: remarks } = await Swal.fire({
       title: `${isApprove ? 'Approve' : 'Reject'} ${titleLabel}?`,
-      html: `For <b>${leave.staff_name || 'Staff'}</b>${
-        leave.shift_name ? `<br/><span class="text-xs text-indigo-600 font-semibold">Shift: ${leave.shift_name}</span>` : ''
-      }<br/><span class="text-xs text-gray-500">From <b>${leave.start_date}</b> to <b>${leave.end_date}</b></span>`,
+      html: `For <b>${leave.staff_name || 'Staff'}</b>${leave.shift_name ? `<br/><span class="text-xs text-indigo-600 font-semibold">Shift: ${leave.shift_name}</span>` : ''
+        }<br/><span class="text-xs text-gray-500">From <b>${leave.start_date}</b> to <b>${leave.end_date}</b></span>`,
       input: 'text',
       inputLabel: `${isApprove ? 'Approval Notes' : 'Rejection Reason'} (Optional)`,
       inputPlaceholder: isApprove ? 'Approved' : 'Duty shortage',
@@ -748,31 +1061,64 @@ export default function AttendanceManagement() {
     }
   };
 
-  // 11. Export Daily to Excel
+  // 11. Export Daily to Excel (exports each shift record including multi-shift and overnight/24h shifts)
   const handleExportDailyExcel = () => {
-    const exportData = staffList.map((staff, idx) => {
+    const exportData = [];
+    let counter = 1;
+
+    staffList.forEach((staff) => {
       const sId = getStaffId(staff);
-      const record = staffAttendanceMap[sId];
-      const duration = record ? computeWorkingHours(record.check_in, record.check_out) : null;
+      const records = staffRecordsMap[sId] || [];
 
-      let statusText = 'Not Checked In';
-      if (record) {
-        statusText = record.check_out ? 'Completed' : 'On Duty (Active)';
+      if (records.length === 0) {
+        exportData.push({
+          '#': counter++,
+          'Staff Name': staff.name || '--',
+          'Staff ID': sId,
+          Role: staff.role || '--',
+          Shift: staff.shift_name || '--',
+          Date: selectedDate,
+          'Overnight / 24h': 'No',
+          Status: 'Not Checked In',
+          'Check-In': '--',
+          'Check-Out': '--',
+          'Working Duration': '00h 00m',
+          Remarks: '',
+        });
+      } else {
+        records.forEach((rec, idx) => {
+          const duration = computeWorkingHours(rec.check_in, rec.check_out);
+          const overnight = isOvernightRecord(rec, selectedDate);
+          let statusText = 'Not Checked In';
+          if (!rec.check_out) {
+            statusText = overnight ? 'On Duty (Overnight)' : 'On Duty (Active)';
+          } else {
+            statusText = overnight ? 'Completed (Overnight)' : 'Completed';
+          }
+
+          const shiftLabel =
+            rec.shift_name || (records.length > 1 ? `Shift ${idx + 1}` : staff.shift_name || '--');
+
+          exportData.push({
+            '#': counter++,
+            'Staff Name': staff.name || '--',
+            'Staff ID': sId,
+            Role: staff.role || '--',
+            Shift: shiftLabel,
+            Date: rec.date || selectedDate,
+            'Overnight / 24h': overnight ? 'Yes' : 'No',
+            Status: statusText,
+            'Check-In': rec.check_in
+              ? dayjs(rec.check_in).format(overnight ? 'DD MMM, hh:mm A' : 'hh:mm A')
+              : '--',
+            'Check-Out': rec.check_out
+              ? dayjs(rec.check_out).format(overnight ? 'DD MMM, hh:mm A' : 'hh:mm A')
+              : '--',
+            'Working Duration': duration ? duration.text : '00h 00m',
+            Remarks: rec.remarks || '',
+          });
+        });
       }
-
-      return {
-        '#': idx + 1,
-        'Staff Name': staff.name || '--',
-        'Staff ID': sId,
-        Role: staff.role || '--',
-        Date: selectedDate,
-        Status: statusText,
-        'Check-In': record?.check_in ? dayjs(record.check_in).format('hh:mm A') : '--',
-        'Check-Out': record?.check_out ? dayjs(record.check_out).format('hh:mm A') : '--',
-        'Working Duration': duration ? duration.text : '--',
-        'Logged Hours': duration ? duration.hours : 0,
-        Remarks: record?.remarks || '',
-      };
     });
 
     const ws = XLSX.utils.json_to_sheet(exportData);
@@ -792,7 +1138,7 @@ export default function AttendanceManagement() {
       const present = summary.present || 0;
       const totalHours = summary.total_hours || 0;
       const incomplete = summary.incomplete_checkouts || 0;
-      const avgHours = totalDays > 0 ? (totalHours / totalDays).toFixed(1) : '0.0';
+      const avgHours = totalDays > 0 ? totalHours / totalDays : 0;
       const rate = totalDays > 0 ? `${Math.round((present / totalDays) * 100)}%` : '0%';
 
       return {
@@ -804,8 +1150,8 @@ export default function AttendanceManagement() {
         'Total Days Logged': totalDays,
         'Present Days': present,
         'Incomplete Check-Outs': incomplete,
-        'Total Work Hours': totalHours,
-        'Avg Hours / Day': avgHours,
+        'Total Work Hours': formatDecimalHours(totalHours),
+        'Avg Hours / Day': formatDecimalHours(avgHours),
         'Attendance Rate': rate,
       };
     });
@@ -821,11 +1167,11 @@ export default function AttendanceManagement() {
   const getInitials = (name) => {
     return name
       ? name
-          .split(' ')
-          .map((n) => n[0])
-          .join('')
-          .substring(0, 2)
-          .toUpperCase()
+        .split(' ')
+        .map((n) => n[0])
+        .join('')
+        .substring(0, 2)
+        .toUpperCase()
       : '??';
   };
 
@@ -872,6 +1218,14 @@ export default function AttendanceManagement() {
               <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-emerald-600' : ''}`} />
             </button>
 
+            <Link
+              to="/salary"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-300 text-sm font-semibold rounded-xl shadow-xs transition active:scale-95"
+            >
+              <IndianRupee className="w-4 h-4" />
+              <span>Salary & Payroll</span>
+            </Link>
+
             <button
               onClick={() => setIsApplyLeaveOpen(true)}
               className="inline-flex items-center gap-2 px-4 py-2.5 bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-300 text-sm font-semibold rounded-xl shadow-xs transition active:scale-95"
@@ -906,11 +1260,10 @@ export default function AttendanceManagement() {
         <div className="flex border-b border-gray-200 mt-6 -mb-5 px-1 gap-6 overflow-x-auto">
           <button
             onClick={() => setActiveTab('daily')}
-            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${
-              activeTab === 'daily'
-                ? 'border-emerald-600 text-emerald-700'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
+            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${activeTab === 'daily'
+              ? 'border-emerald-600 text-emerald-700'
+              : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
           >
             <Timer className="w-4 h-4" />
             <span>Daily Attendance & Check-In</span>
@@ -921,11 +1274,10 @@ export default function AttendanceManagement() {
 
           <button
             onClick={() => setActiveTab('leaves')}
-            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${
-              activeTab === 'leaves'
-                ? 'border-emerald-600 text-emerald-700'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
+            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${activeTab === 'leaves'
+              ? 'border-emerald-600 text-emerald-700'
+              : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
           >
             <Briefcase className="w-4 h-4" />
             <span>Leave Requests</span>
@@ -938,11 +1290,10 @@ export default function AttendanceManagement() {
 
           <button
             onClick={() => setActiveTab('duty')}
-            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${
-              activeTab === 'duty'
-                ? 'border-indigo-600 text-indigo-700'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
+            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${activeTab === 'duty'
+              ? 'border-indigo-600 text-indigo-700'
+              : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
           >
             <Building2 className="w-4 h-4" />
             <span>Official Duty (OD)</span>
@@ -955,11 +1306,10 @@ export default function AttendanceManagement() {
 
           <button
             onClick={() => setActiveTab('summary')}
-            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${
-              activeTab === 'summary'
-                ? 'border-emerald-600 text-emerald-700'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
+            className={`pb-3.5 text-sm font-bold flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${activeTab === 'summary'
+              ? 'border-emerald-600 text-emerald-700'
+              : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
           >
             <FileText className="w-4 h-4" />
             <span>Monthly Summary & Hours</span>
@@ -1037,8 +1387,8 @@ export default function AttendanceManagement() {
             <div className="bg-white rounded-xl p-4 border border-gray-200/80 shadow-xs flex items-center justify-between col-span-2 lg:col-span-1">
               <div>
                 <p className="text-xs font-medium text-indigo-600 uppercase tracking-wider">Hours Logged</p>
-                <p className="text-2xl font-bold text-indigo-600 mt-1">
-                  {dailyStats.totalHours} <span className="text-xs font-normal text-gray-400">hrs</span>
+                <p className="text-xl font-bold text-indigo-600 mt-1">
+                  {dailyStats.totalHours}
                 </p>
               </div>
               <div className="w-10 h-10 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -1062,22 +1412,20 @@ export default function AttendanceManagement() {
 
               <button
                 onClick={() => setSelectedDate(dayjs().format('YYYY-MM-DD'))}
-                className={`px-3 py-2 text-xs font-semibold rounded-xl border transition ${
-                  selectedDate === dayjs().format('YYYY-MM-DD')
-                    ? 'bg-emerald-600 text-white border-emerald-600'
-                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
-                }`}
+                className={`px-3 py-2 text-xs font-semibold rounded-xl border transition ${selectedDate === dayjs().format('YYYY-MM-DD')
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
               >
                 Today
               </button>
 
               <button
                 onClick={() => setSelectedDate(dayjs().subtract(1, 'day').format('YYYY-MM-DD'))}
-                className={`px-3 py-2 text-xs font-semibold rounded-xl border transition ${
-                  selectedDate === dayjs().subtract(1, 'day').format('YYYY-MM-DD')
-                    ? 'bg-emerald-600 text-white border-emerald-600'
-                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
-                }`}
+                className={`px-3 py-2 text-xs font-semibold rounded-xl border transition ${selectedDate === dayjs().subtract(1, 'day').format('YYYY-MM-DD')
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
               >
                 Yesterday
               </button>
@@ -1100,6 +1448,62 @@ export default function AttendanceManagement() {
               )}
             </div>
           </div>
+
+          {/* Active Overnight Shifts Banner (Staff checked in previous evening, checking out this morning) */}
+          {activeOvernightList.length > 0 && (
+            <div className="bg-indigo-50/90 border border-indigo-200 rounded-2xl p-4 shadow-xs space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                    <Moon className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-indigo-950 flex items-center gap-2">
+                      <span>Active Overnight Shifts</span>
+                      <span className="px-2 py-0.5 text-[11px] font-bold bg-indigo-200/80 text-indigo-900 rounded-full">
+                        {activeOvernightList.length} on duty
+                      </span>
+                    </h3>
+                    <p className="text-xs text-indigo-700">
+                      Checked in on {formatShortDate(dayjs(selectedDate).subtract(1, 'day').format('YYYY-MM-DD'))} evening — ready for morning check-out today ({formatShortDate(selectedDate)}).
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {activeOvernightList.map(({ staff, record }) => {
+                  const sId = getStaffId(staff);
+                  const elapsed = computeWorkingHours(record.check_in, null);
+                  const busy = actionLoadingId === sId;
+                  return (
+                    <div
+                      key={record._id || sId}
+                      className="bg-white border border-indigo-200/80 rounded-xl p-3 flex items-center justify-between gap-3 shadow-2xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-gray-900 truncate">{staff.name || record.staff_name || 'Staff'}</p>
+                        <p className="text-[11px] text-indigo-700 font-medium mt-0.5">
+                          In: {formatShortDate(record.check_in || record.date)}, {formatTime(record.check_in)}
+                        </p>
+                        <p className="text-[10px] text-gray-500 mt-0.5">
+                          Elapsed: <span className="font-bold text-indigo-700">{elapsed.text}</span>
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => openCheckOutModal(staff, record)}
+                        disabled={busy}
+                        className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50"
+                      >
+                        {busy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
+                        <span>Check Out</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Search & Filter Toolbar */}
           <div className="bg-white rounded-xl border border-gray-200/80 p-3.5 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-3">
@@ -1127,33 +1531,29 @@ export default function AttendanceManagement() {
             <div className="flex items-center bg-gray-100 p-1 rounded-lg text-xs font-medium text-gray-600 overflow-x-auto w-full sm:w-auto">
               <button
                 onClick={() => setFilterMode('all')}
-                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
-                  filterMode === 'all' ? 'bg-white text-emerald-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                }`}
+                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${filterMode === 'all' ? 'bg-white text-emerald-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                  }`}
               >
                 All ({staffList.length})
               </button>
               <button
                 onClick={() => setFilterMode('on_duty')}
-                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
-                  filterMode === 'on_duty' ? 'bg-white text-emerald-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                }`}
+                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${filterMode === 'on_duty' ? 'bg-white text-emerald-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                  }`}
               >
                 On Duty ({dailyStats.onDuty})
               </button>
               <button
                 onClick={() => setFilterMode('completed')}
-                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
-                  filterMode === 'completed' ? 'bg-white text-teal-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                }`}
+                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${filterMode === 'completed' ? 'bg-white text-teal-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                  }`}
               >
                 Completed ({dailyStats.completed})
               </button>
               <button
                 onClick={() => setFilterMode('not_checked_in')}
-                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
-                  filterMode === 'not_checked_in' ? 'bg-white text-slate-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                }`}
+                className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${filterMode === 'not_checked_in' ? 'bg-white text-slate-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                  }`}
               >
                 Not Checked In ({dailyStats.notCheckedIn})
               </button>
@@ -1193,7 +1593,7 @@ export default function AttendanceManagement() {
                   <thead>
                     <tr className="bg-gray-50 border-b border-gray-200 text-xs font-semibold text-gray-500 uppercase tracking-wider">
                       <th className="py-3.5 px-4">Staff Member</th>
-                      <th className="py-3.5 px-4">Staff ID</th>
+                      {/* <th className="py-3.5 px-4">Staff ID</th> */}
                       <th className="py-3.5 px-4">Role & Speciality</th>
                       <th className="py-3.5 px-4">Status Today</th>
                       <th className="py-3.5 px-4">Check-In Time</th>
@@ -1206,15 +1606,34 @@ export default function AttendanceManagement() {
                   <tbody className="divide-y divide-gray-100">
                     {filteredStaff.map((staff) => {
                       const sId = getStaffId(staff);
-                      const record = staffAttendanceMap[sId];
-                      const isCheckedIn = !!record;
-                      const isCompleted = record && !!record.check_out;
-                      const isOnDuty = record && !record.check_out;
-                      const duration = record ? computeWorkingHours(record.check_in, record.check_out) : null;
+                      const records = staffRecordsMap[sId] || [];
+                      const activeRecord = records.find((r) => !r.check_out);
+                      const completedRecords = records.filter((r) => !!r.check_out);
+                      const isCheckedIn = records.length > 0;
+                      const isOnDuty = !!activeRecord;
+                      const isCompleted = isCheckedIn && !isOnDuty;
+                      const isCarryover = records.some((r) => r._isOvernightCarryover);
+                      const prevCompletedOvernight = completedOvernightTodayMap[sId];
                       const isActionBusy = actionLoadingId === sId;
 
+                      const attendedShiftIds = new Set(records.map((r) => r.shift_id).filter(Boolean));
+                      const remainingShifts = shifts.filter((s) => !attendedShiftIds.has(s._id));
+
+                      // Calculate combined total minutes for all shifts worked today
+                      let totalStaffMinutes = 0;
+                      records.forEach((r) => {
+                        if (!r.check_out) {
+                          totalStaffMinutes += computeWorkingHours(r.check_in, null).minutes;
+                        } else {
+                          totalStaffMinutes += computeWorkingHours(r.check_in, r.check_out).minutes;
+                        }
+                      });
+
                       return (
-                        <tr key={sId} className="hover:bg-slate-50/80 transition-colors">
+                        <tr
+                          key={sId}
+                          className={`hover:bg-slate-50/80 transition-colors ${isCarryover ? 'bg-indigo-50/30' : ''}`}
+                        >
                           {/* Staff Name & Avatar */}
                           <td className="py-3.5 px-4">
                             <div className="flex items-center gap-3">
@@ -1237,9 +1656,9 @@ export default function AttendanceManagement() {
                           </td>
 
                           {/* Staff ID */}
-                          <td className="py-3.5 px-4 text-xs font-mono font-medium text-gray-600">
+                          {/* <td className="py-3.5 px-4 text-xs font-mono font-medium text-gray-600">
                             {sId}
-                          </td>
+                          </td> */}
 
                           {/* Role */}
                           <td className="py-3.5 px-4">
@@ -1249,111 +1668,338 @@ export default function AttendanceManagement() {
                             {staff.speciality && (
                               <p className="text-xs text-gray-400 mt-0.5">{staff.speciality}</p>
                             )}
+                            {staff.shift_name && (
+                              <p className="text-[10px] text-teal-600 font-medium mt-0.5" title="Assigned Default Shift">
+                                Default: {staff.shift_name}
+                              </p>
+                            )}
                           </td>
 
                           {/* Status Badge */}
                           <td className="py-3.5 px-4">
-                            {isOnDuty ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200">
-                                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                                <span>Active (On Duty)</span>
-                              </span>
-                            ) : isCompleted ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border bg-teal-50 text-teal-700 border-teal-200">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-teal-600" />
-                                <span>Shift Completed</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border bg-gray-50 text-gray-500 border-gray-200">
-                                <span className="w-2 h-2 rounded-full bg-gray-400" />
-                                <span>Not Checked In</span>
-                              </span>
-                            )}
+                            <div className="flex flex-col items-start gap-1">
+                              {isOnDuty ? (
+                                <>
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${isOvernightRecord(activeRecord, selectedDate)
+                                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      }`}
+                                  >
+                                    {isOvernightRecord(activeRecord, selectedDate) ? (
+                                      <Moon className="w-3 h-3 text-indigo-600" />
+                                    ) : (
+                                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                                    )}
+                                    <span>
+                                      {isOvernightRecord(activeRecord, selectedDate)
+                                        ? 'Overnight (On Duty)'
+                                        : 'Active (On Duty)'}
+                                    </span>
+                                  </span>
+                                  {activeRecord.shift_name && (
+                                    <span className="text-[11px] font-bold text-slate-700">
+                                      {activeRecord.shift_name}
+                                    </span>
+                                  )}
+                                  {completedRecords.length > 0 && (
+                                    <span className="text-[10px] text-teal-700 bg-teal-50 border border-teal-100 px-1.5 py-0.5 rounded-md font-medium">
+                                      +{completedRecords.length} completed earlier
+                                    </span>
+                                  )}
+                                </>
+                              ) : isCompleted ? (
+                                <>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border bg-teal-50 text-teal-700 border-teal-200">
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-teal-600" />
+                                      <span>
+                                        {records.length > 1
+                                          ? `${records.length} Shifts Completed`
+                                          : 'Shift Completed'}
+                                      </span>
+                                    </span>
+                                    {records.some((r) => isOvernightRecord(r, selectedDate)) && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                        <Moon className="w-2.5 h-2.5" /> Overnight
+                                      </span>
+                                    )}
+                                  </div>
+                                  {records.length > 1 ? (
+                                    <div className="flex items-center gap-1 flex-wrap mt-0.5">
+                                      {records.map((r, i) => (
+                                        <span
+                                          key={r._id || i}
+                                          className="text-[10px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded"
+                                          title={`${r.shift_name || 'Shift'}: ${formatTime(r.check_in)} - ${formatTime(r.check_out)}`}
+                                        >
+                                          {r.shift_name || `Shift ${i + 1}`}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    records[0].shift_name && (
+                                      <span className="text-[11px] text-slate-500 font-medium">
+                                        {records[0].shift_name}
+                                      </span>
+                                    )
+                                  )}
+                                </>
+                              ) : (
+                                <>
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border bg-gray-50 text-gray-500 border-gray-200">
+                                    <span className="w-2 h-2 rounded-full bg-gray-400" />
+                                    <span>Not Checked In</span>
+                                  </span>
+                                  {prevCompletedOvernight && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-md">
+                                      <Moon className="w-2.5 h-2.5" />
+                                      Prev overnight ended {formatTime(prevCompletedOvernight.check_out)}
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                            </div>
                           </td>
 
                           {/* Check-In Time */}
                           <td className="py-3.5 px-4 text-xs text-gray-700 font-medium">
-                            {record?.check_in ? (
+                            {records.length === 0 ? (
+                              <span className="text-gray-400">--</span>
+                            ) : records.length === 1 ? (
                               <div>
-                                <span className="font-bold text-gray-800">{formatTime(record.check_in)}</span>
-                                {record.remarks && (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold text-gray-800">{formatTime(records[0].check_in)}</span>
+                                  {getRecordCheckInDate(records[0]) && getRecordCheckInDate(records[0]) !== selectedDate && (
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">
+                                      {formatShortDate(getRecordCheckInDate(records[0]))}
+                                    </span>
+                                  )}
+                                </div>
+                                {records[0].remarks && (
                                   <p className="text-[11px] text-gray-400 italic truncate max-w-xs">
-                                    "{record.remarks}"
+                                    "{records[0].remarks}"
                                   </p>
                                 )}
                               </div>
                             ) : (
-                              <span className="text-gray-400">--</span>
+                              <div className="space-y-1">
+                                {records.map((r, i) => {
+                                  const inD = getRecordCheckInDate(r);
+                                  const hasDiff = inD && inD !== selectedDate;
+                                  return (
+                                    <div key={r._id || i} className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="font-semibold text-slate-500 text-[10px] uppercase w-12 truncate" title={r.shift_name}>
+                                        {r.shift_name ? r.shift_name.split(' ')[0] : `S${i + 1}`}:
+                                      </span>
+                                      <span className="font-bold text-gray-800">{formatTime(r.check_in)}</span>
+                                      {hasDiff && (
+                                        <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-indigo-100 text-indigo-700">
+                                          {formatShortDate(inD)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             )}
                           </td>
 
                           {/* Check-Out Time */}
                           <td className="py-3.5 px-4 text-xs text-gray-700 font-medium">
-                            {record?.check_out ? (
-                              <span className="font-bold text-gray-800">{formatTime(record.check_out)}</span>
-                            ) : isOnDuty ? (
-                              <span className="text-amber-600 text-xs italic font-medium">Currently on shift</span>
-                            ) : (
+                            {records.length === 0 ? (
                               <span className="text-gray-400">--</span>
+                            ) : records.length === 1 ? (
+                              records[0].check_out ? (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold text-gray-800">{formatTime(records[0].check_out)}</span>
+                                  {getRecordCheckInDate(records[0]) &&
+                                    getRecordCheckOutDate(records[0]) &&
+                                    getRecordCheckInDate(records[0]) !== getRecordCheckOutDate(records[0]) && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">
+                                        +1d ({formatShortDate(getRecordCheckOutDate(records[0]))})
+                                      </span>
+                                    )}
+                                </div>
+                              ) : (
+                                <span
+                                  className={`text-xs italic font-medium ${isOvernightRecord(records[0], selectedDate)
+                                    ? 'text-indigo-600'
+                                    : 'text-amber-600'
+                                    }`}
+                                >
+                                  {isOvernightRecord(records[0], selectedDate)
+                                    ? 'On overnight shift'
+                                    : 'Currently on shift'}
+                                </span>
+                              )
+                            ) : (
+                              <div className="space-y-1">
+                                {records.map((r, i) => {
+                                  const inD = getRecordCheckInDate(r);
+                                  const outD = getRecordCheckOutDate(r);
+                                  const crossed = inD && outD && inD !== outD;
+                                  const isOutOvernight = isOvernightRecord(r, selectedDate);
+                                  return (
+                                    <div key={r._id || i} className="flex items-center gap-1.5 flex-wrap">
+                                      {r.check_out ? (
+                                        <>
+                                          <span className="font-bold text-gray-800">{formatTime(r.check_out)}</span>
+                                          {crossed && (
+                                            <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-indigo-100 text-indigo-700">
+                                              +1d
+                                            </span>
+                                          )}
+                                        </>
+                                      ) : (
+                                        <span
+                                          className={`text-[11px] font-bold ${isOutOvernight ? 'text-indigo-600' : 'text-amber-600'
+                                            }`}
+                                        >
+                                          {isOutOvernight ? 'On overnight' : 'Active'}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             )}
                           </td>
 
                           {/* Working Duration */}
                           <td className="py-3.5 px-4 text-xs">
-                            {duration ? (
-                              <div>
-                                <span className="font-bold text-emerald-700">{duration.text}</span>
-                                {duration.isActive && (
-                                  <span className="block text-[10px] text-gray-400 font-medium">in progress</span>
-                                )}
-                              </div>
-                            ) : (
+                            {records.length === 0 ? (
                               <span className="text-gray-400">--</span>
+                            ) : records.length === 1 ? (
+                              (() => {
+                                const dur = computeWorkingHours(records[0].check_in, records[0].check_out);
+                                return (
+                                  <div>
+                                    <span className="font-bold text-emerald-700">{dur.text}</span>
+                                    {dur.isActive ? (
+                                      <span className="block text-[10px] text-gray-400 font-medium">in progress</span>
+                                    ) : (
+                                      dur.minutes === 24 * 60 && (
+                                        <span className="block text-[10px] text-purple-600 font-bold">24h shift</span>
+                                      )
+                                    )}
+                                  </div>
+                                );
+                              })()
+                            ) : (
+                              <div>
+                                <span className="font-bold text-emerald-700">
+                                  {formatDurationFromMinutes(totalStaffMinutes)}
+                                </span>
+                                <span className="block text-[10px] text-gray-400 font-medium">
+                                  {records.length} shifts combined
+                                </span>
+                              </div>
                             )}
                           </td>
 
-                          {/* Attendance Action Button (Check-In / Check-Out) */}
+                          {/* Attendance Action Button (Admin Mark / Check-In / Check-Out / Edit) */}
                           <td className="py-3.5 px-4 text-center">
                             {!isCheckedIn ? (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  onClick={() => handleCheckIn(staff)}
-                                  disabled={isActionBusy}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50"
-                                >
-                                  {isActionBusy ? (
-                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <LogIn className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>Check In</span>
-                                </button>
-                                <button
-                                  onClick={() => handleCheckInWithRemarks(staff)}
-                                  title="Check In with Note"
-                                  className="p-1.5 text-gray-400 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition"
-                                >
-                                  <Plus className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ) : isOnDuty ? (
                               <button
-                                onClick={() => handleCheckOut(staff, record)}
+                                onClick={() => openMarkAttendanceModal(staff)}
                                 disabled={isActionBusy}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50"
+                                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50"
+                                title="Mark Check-In / Check-Out with Date & Time"
                               >
                                 {isActionBusy ? (
                                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                                 ) : (
-                                  <LogOut className="w-3.5 h-3.5" />
+                                  <LogIn className="w-3.5 h-3.5" />
                                 )}
-                                <span>Check Out</span>
+                                <span>Mark / Check In</span>
                               </button>
+                            ) : isOnDuty ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  onClick={() => openCheckOutModal(staff, activeRecord)}
+                                  disabled={isActionBusy}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-white rounded-xl text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50 ${isOvernightRecord(activeRecord, selectedDate)
+                                    ? 'bg-indigo-600 hover:bg-indigo-700'
+                                    : 'bg-amber-600 hover:bg-amber-700'
+                                    }`}
+                                  title="Select Check-Out Date & Time"
+                                >
+                                  {isActionBusy ? (
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <LogOut className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>
+                                    {isOvernightRecord(activeRecord, selectedDate)
+                                      ? 'Check Out (Overnight)'
+                                      : 'Check Out'}
+                                  </span>
+                                </button>
+                                <button
+                                  onClick={() => openEditAttendanceModal(staff, activeRecord)}
+                                  title="Edit Check-In / Shift / Time"
+                                  className="p-1.5 text-gray-400 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition border border-transparent hover:border-teal-200"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             ) : (
-                              <span className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-gray-500 bg-gray-100 rounded-lg">
-                                <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                <span>Completed</span>
-                              </span>
+                              <div className="inline-flex items-center gap-1.5 flex-wrap justify-center">
+                                {remainingShifts.length > 0 ? (
+                                  <button
+                                    onClick={() => openMarkAttendanceModal(staff)}
+                                    disabled={isActionBusy}
+                                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50"
+                                    title="Check in for another shift today"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>New Shift</span>
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-gray-500 bg-gray-100 rounded-lg">
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    <span>All Shifts Done</span>
+                                  </span>
+                                )}
+
+                                {records.length === 1 ? (
+                                  <button
+                                    onClick={() => openEditAttendanceModal(staff, records[0])}
+                                    title="Edit Check-In / Check-Out Date & Time"
+                                    className="p-1.5 text-gray-400 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition border border-transparent hover:border-teal-200"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <div className="relative group">
+                                    <button
+                                      title="Edit Shifts"
+                                      className="p-1.5 text-gray-500 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition border border-gray-200 hover:border-teal-300 flex items-center gap-1 text-[11px] font-bold"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5 text-teal-600" />
+                                      <span>Edit</span>
+                                    </button>
+                                    <div className="hidden group-hover:block absolute right-0 z-20 mt-1 w-52 bg-white border border-slate-200 rounded-xl shadow-lg p-1.5 text-left">
+                                      <p className="text-[10px] font-bold text-slate-400 uppercase px-2 py-1">
+                                        Select Shift to Edit
+                                      </p>
+                                      {records.map((r, idx) => (
+                                        <button
+                                          key={r._id || idx}
+                                          onClick={() => openEditAttendanceModal(staff, r)}
+                                          className="w-full text-left px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-teal-50 hover:text-teal-800 rounded-lg transition flex items-center justify-between"
+                                        >
+                                          <span className="truncate">{r.shift_name || `Shift ${idx + 1}`}</span>
+                                          <span className="text-[10px] text-slate-400 ml-1 shrink-0">
+                                            {formatTime(r.check_in)}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </td>
 
@@ -1391,9 +2037,8 @@ export default function AttendanceManagement() {
                     setLeaveFilter('all');
                     setLeavePage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    leaveFilter === 'all' ? 'bg-white text-emerald-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${leaveFilter === 'all' ? 'bg-white text-emerald-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                    }`}
                 >
                   All ({pureLeaveRequests.length})
                 </button>
@@ -1402,11 +2047,10 @@ export default function AttendanceManagement() {
                     setLeaveFilter('pending');
                     setLeavePage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    leaveFilter === 'pending'
-                      ? 'bg-white text-amber-700 shadow-xs font-semibold'
-                      : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${leaveFilter === 'pending'
+                    ? 'bg-white text-amber-700 shadow-xs font-semibold'
+                    : 'hover:text-gray-900'
+                    }`}
                 >
                   Pending ({pureLeaveRequests.filter((l) => l.status === 'pending').length})
                 </button>
@@ -1415,11 +2059,10 @@ export default function AttendanceManagement() {
                     setLeaveFilter('approved');
                     setLeavePage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    leaveFilter === 'approved'
-                      ? 'bg-white text-emerald-700 shadow-xs font-semibold'
-                      : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${leaveFilter === 'approved'
+                    ? 'bg-white text-emerald-700 shadow-xs font-semibold'
+                    : 'hover:text-gray-900'
+                    }`}
                 >
                   Approved ({pureLeaveRequests.filter((l) => l.status === 'approved').length})
                 </button>
@@ -1428,9 +2071,8 @@ export default function AttendanceManagement() {
                     setLeaveFilter('rejected');
                     setLeavePage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    leaveFilter === 'rejected' ? 'bg-white text-red-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${leaveFilter === 'rejected' ? 'bg-white text-red-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                    }`}
                 >
                   Rejected ({pureLeaveRequests.filter((l) => l.status === 'rejected').length})
                 </button>
@@ -1566,13 +2208,12 @@ export default function AttendanceManagement() {
 
                             <td className="py-3.5 px-4">
                               <span
-                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${
-                                  leave.status === 'approved'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : leave.status === 'rejected'
+                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${leave.status === 'approved'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : leave.status === 'rejected'
                                     ? 'bg-red-50 text-red-700 border-red-200'
                                     : 'bg-amber-50 text-amber-700 border-amber-200'
-                                }`}
+                                  }`}
                               >
                                 {leave.status}
                               </span>
@@ -1665,9 +2306,8 @@ export default function AttendanceManagement() {
                     setDutyFilter('all');
                     setDutyPage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    dutyFilter === 'all' ? 'bg-white text-indigo-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${dutyFilter === 'all' ? 'bg-white text-indigo-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                    }`}
                 >
                   All ({officialDutyRequests.length})
                 </button>
@@ -1676,11 +2316,10 @@ export default function AttendanceManagement() {
                     setDutyFilter('pending');
                     setDutyPage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    dutyFilter === 'pending'
-                      ? 'bg-white text-amber-700 shadow-xs font-semibold'
-                      : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${dutyFilter === 'pending'
+                    ? 'bg-white text-amber-700 shadow-xs font-semibold'
+                    : 'hover:text-gray-900'
+                    }`}
                 >
                   Pending ({officialDutyRequests.filter((l) => l.status === 'pending').length})
                 </button>
@@ -1689,11 +2328,10 @@ export default function AttendanceManagement() {
                     setDutyFilter('approved');
                     setDutyPage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    dutyFilter === 'approved'
-                      ? 'bg-white text-emerald-700 shadow-xs font-semibold'
-                      : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${dutyFilter === 'approved'
+                    ? 'bg-white text-emerald-700 shadow-xs font-semibold'
+                    : 'hover:text-gray-900'
+                    }`}
                 >
                   Approved ({officialDutyRequests.filter((l) => l.status === 'approved').length})
                 </button>
@@ -1702,9 +2340,8 @@ export default function AttendanceManagement() {
                     setDutyFilter('rejected');
                     setDutyPage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-md transition ${
-                    dutyFilter === 'rejected' ? 'bg-white text-red-700 shadow-xs font-semibold' : 'hover:text-gray-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-md transition ${dutyFilter === 'rejected' ? 'bg-white text-red-700 shadow-xs font-semibold' : 'hover:text-gray-900'
+                    }`}
                 >
                   Rejected ({officialDutyRequests.filter((l) => l.status === 'rejected').length})
                 </button>
@@ -1844,13 +2481,12 @@ export default function AttendanceManagement() {
 
                             <td className="py-3.5 px-4">
                               <span
-                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${
-                                  duty.status === 'approved'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : duty.status === 'rejected'
+                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${duty.status === 'approved'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : duty.status === 'rejected'
                                     ? 'bg-red-50 text-red-700 border-red-200'
                                     : 'bg-amber-50 text-amber-700 border-amber-200'
-                                }`}
+                                  }`}
                               >
                                 {duty.status}
                               </span>
@@ -2000,7 +2636,7 @@ export default function AttendanceManagement() {
                       const total = summary.total_days || 0;
                       const incomplete = summary.incomplete_checkouts || 0;
                       const totalHours = summary.total_hours || 0;
-                      const avgHours = total > 0 ? (totalHours / total).toFixed(1) : '0.0';
+                      const avgHours = total > 0 ? totalHours / total : 0;
                       const rate = total > 0 ? Math.round(((summary.present || 0) / total) * 100) : 0;
 
                       return (
@@ -2021,19 +2657,18 @@ export default function AttendanceManagement() {
                               <span className="text-xs text-gray-400">0</span>
                             )}
                           </td>
-                          <td className="py-3.5 px-4 font-bold text-teal-700 text-base">
-                            {totalHours} <span className="text-xs font-normal text-gray-400">hrs</span>
+                          <td className="py-3.5 px-4 font-bold text-teal-700 text-sm whitespace-nowrap">
+                            {formatDecimalHours(totalHours)}
                           </td>
-                          <td className="py-3.5 px-4 font-semibold text-indigo-700">
-                            {avgHours} <span className="text-xs font-normal text-gray-400">hrs</span>
+                          <td className="py-3.5 px-4 font-semibold text-indigo-700 text-sm whitespace-nowrap">
+                            {formatDecimalHours(avgHours)}
                           </td>
                           <td className="py-3.5 px-4">
                             <div className="flex items-center gap-2">
                               <div className="w-16 bg-gray-100 rounded-full h-2 overflow-hidden">
                                 <div
-                                  className={`h-full rounded-full ${
-                                    rate >= 80 ? 'bg-emerald-500' : rate >= 60 ? 'bg-amber-500' : 'bg-red-500'
-                                  }`}
+                                  className={`h-full rounded-full ${rate >= 80 ? 'bg-emerald-500' : rate >= 60 ? 'bg-amber-500' : 'bg-red-500'
+                                    }`}
                                   style={{ width: `${rate}%` }}
                                 />
                               </div>
@@ -2205,10 +2840,10 @@ export default function AttendanceManagement() {
               </button>
             </div>
 
-            {/* Filter Date Range */}
+            {/* Filter Date Range & Add Missing Date */}
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 my-4 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs font-bold text-gray-600 uppercase">History Date Range:</span>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-bold text-gray-600 uppercase">History Date Range:</span>
                 <input
                   type="date"
                   value={historyDateRange.startDate}
@@ -2229,6 +2864,14 @@ export default function AttendanceManagement() {
                   Apply
                 </button>
               </div>
+
+              <button
+                onClick={() => openMarkAttendanceModal(selectedStaffForHistory, dayjs().subtract(1, 'day').format('YYYY-MM-DD'))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-lg transition shadow-2xs"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Mark Missing Date</span>
+              </button>
             </div>
 
             {/* History Table */}
@@ -2242,59 +2885,112 @@ export default function AttendanceManagement() {
                 No attendance logs found in this date range.
               </div>
             ) : (
-              <div className="border border-gray-200 rounded-xl overflow-hidden">
+              <div className="border border-gray-200 rounded-xl overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="bg-gray-50 border-b border-gray-200 text-gray-500 font-bold uppercase tracking-wider">
                       <th className="py-2.5 px-3">Date</th>
+                      <th className="py-2.5 px-3">Shift</th>
                       <th className="py-2.5 px-3">Check-In</th>
                       <th className="py-2.5 px-3">Check-Out</th>
                       <th className="py-2.5 px-3">Duration</th>
                       <th className="py-2.5 px-3">Status</th>
                       <th className="py-2.5 px-3">Remarks</th>
+                      <th className="py-2.5 px-3 text-right">Edit</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {staffHistoryRecords.map((rec) => {
                       const duration = computeWorkingHours(rec.check_in, rec.check_out);
                       const isComplete = !!rec.check_out;
+                      const inDate = getRecordCheckInDate(rec);
+                      const outDate = getRecordCheckOutDate(rec);
+                      const isOvernight = isOvernightRecord(rec);
+                      const hasDiffOutDate = inDate && outDate && outDate !== inDate;
 
                       return (
-                        <tr key={rec._id || rec.date} className="hover:bg-slate-50">
-                          <td className="py-2.5 px-3 font-bold text-gray-800">
-                            {dayjs(rec.date).format('DD MMM YYYY (ddd)')}
+                        <tr key={rec._id || rec.date} className={`hover:bg-slate-50 ${isOvernight ? 'bg-indigo-50/20' : ''}`}>
+                          <td className="py-2.5 px-3 font-bold text-gray-800 whitespace-nowrap">
+                            {dayjs(rec.date || inDate).format('DD MMM YYYY (ddd)')}
                           </td>
-                          <td className="py-2.5 px-3 font-semibold text-gray-800">
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-gray-100 text-gray-700">
+                              {rec.shift_name || 'Standard'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-gray-800 whitespace-nowrap">
                             {formatTime(rec.check_in)}
                           </td>
-                          <td className="py-2.5 px-3 font-semibold text-gray-800">
+                          <td className="py-2.5 px-3 font-semibold text-gray-800 whitespace-nowrap">
                             {rec.check_out ? (
-                              formatTime(rec.check_out)
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span>{formatTime(rec.check_out)}</span>
+                                {hasDiffOutDate && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">
+                                    +1d ({formatShortDate(outDate)})
+                                  </span>
+                                )}
+                              </div>
                             ) : (
-                              <span className="text-amber-600 italic">On duty</span>
+                              <div className="flex items-center gap-2">
+                                <span className={`italic ${isOvernight ? 'text-indigo-600' : 'text-amber-600'}`}>
+                                  {isOvernight ? 'On overnight' : 'On duty'}
+                                </span>
+                                {rec._id && (
+                                  <button
+                                    onClick={() => openCheckOutModal(selectedStaffForHistory, rec)}
+                                    disabled={actionLoadingId === getStaffId(selectedStaffForHistory)}
+                                    className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[10px] font-bold transition disabled:opacity-50"
+                                  >
+                                    Check Out
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </td>
-                          <td className="py-2.5 px-3 font-bold text-emerald-700">
+                          <td className="py-2.5 px-3 font-bold text-emerald-700 whitespace-nowrap">
                             {duration.text}
                           </td>
                           <td className="py-2.5 px-3">
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
-                                isComplete
-                                  ? 'bg-teal-50 text-teal-700 border-teal-200'
-                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              }`}
-                            >
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span
-                                className={`w-1.5 h-1.5 rounded-full ${
-                                  isComplete ? 'bg-teal-500' : 'bg-emerald-500 animate-pulse'
-                                }`}
-                              />
-                              <span>{isComplete ? 'Completed' : 'On Duty'}</span>
-                            </span>
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${isComplete
+                                  ? 'bg-teal-50 text-teal-700 border-teal-200'
+                                  : isOvernight
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${isComplete
+                                    ? 'bg-teal-500'
+                                    : isOvernight
+                                      ? 'bg-indigo-500 animate-pulse'
+                                      : 'bg-emerald-500 animate-pulse'
+                                    }`}
+                                />
+                                <span>{isComplete ? 'Completed' : 'On Duty'}</span>
+                              </span>
+                              {isOvernight && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">
+                                  <Moon className="w-2.5 h-2.5" /> Overnight
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 px-3 text-gray-500 italic max-w-xs truncate">
                             {rec.remarks || '--'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            {rec._id && (
+                              <button
+                                onClick={() => openEditAttendanceModal(selectedStaffForHistory, rec)}
+                                title="Edit Check-In / Check-Out Date & Time"
+                                className="p-1.5 text-gray-400 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </td>
                         </tr>
                       );
@@ -2306,6 +3002,20 @@ export default function AttendanceManagement() {
           </div>
         </div>
       )}
+
+      {/* ================= MODAL 3: ADMIN DATE-TIME ATTENDANCE MODAL ================= */}
+      <MarkAttendanceModal
+        isOpen={attendanceModal.isOpen}
+        mode={attendanceModal.mode}
+        staff={attendanceModal.staff}
+        record={attendanceModal.record}
+        defaultDate={attendanceModal.defaultDate || selectedDate}
+        shifts={shifts}
+        existingRecords={attendanceModal.existingRecords || []}
+        submitting={modalSubmitting}
+        onClose={closeAttendanceModal}
+        onSubmit={handleAttendanceModalSubmit}
+      />
     </div>
   );
 }

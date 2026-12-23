@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { LayoutDashboard, CalendarDays, Users, BarChart3, Settings, LogOut, Check, Menu, Clock, FileText, UserPlus, Zap, Download, ChevronLeft, UserCircle, Bell, ChevronDown, ArrowLeft, Stethoscope, User, Key, Lock, User2, CheckCircle2, Edit3 , Plus , X, AlertCircle, CalendarCheck} from 'lucide-react';
+import { LayoutDashboard, CalendarDays, Users, BarChart3, Settings, LogOut, Check, Menu, Clock, FileText, UserPlus, Zap, Download, ChevronLeft, UserCircle, Bell, ChevronDown, ArrowLeft, Stethoscope, User, Key, Lock, User2, CheckCircle2, Edit3 , Plus , X, AlertCircle, CalendarCheck, IndianRupee} from 'lucide-react';
 import axios from 'axios';
 import moment from 'moment';
 import DateSetting from './DateSetting';
@@ -18,6 +18,7 @@ import EditReceipt from '../pages/newupdate/EditReceipt.jsx'
 import DoctorLedgerPage from '../pages/newupdate/DoctorLedger.jsx'
 import Staff from '../pages/staff/Staff.jsx';
 import AttendanceManagement from '../pages/attendance/AttendanceManagement.jsx';
+import SalaryManagement from '../pages/salary/SalaryManagement.jsx';
 import RefundUser from '../pages/newupdate/RefundUser.jsx'
 import { useUser } from '../context/UserContext.jsx';
 import Setting from '../pages/setting/Setting.jsx';
@@ -396,6 +397,7 @@ const   Dashboard = () => {
   { icon: Zap, label: "Refund", key: "refund", path: "/refund",display:checkPermission('Refund') },
   { icon: User, label: "Staff", key: "staff", path: "/staff",display:checkPermission('Staff') },
   { icon: CalendarCheck, label: "Attendance", key: "attendance", path: "/attendance", display: checkPermission('Attendance') || checkPermission('Staff') },
+  { icon: IndianRupee, label: "Salary", key: "salary", path: "/salary", display: checkPermission('Salary') || checkPermission('Staff') },
   { icon: Settings, label: "Setting", key: "settings", path: "/settings",display:checkPermission('Setting') }
 ];
 
@@ -710,6 +712,7 @@ const   Dashboard = () => {
                                 {checkPermission('Refund')&&<QuickActionButton icon={Zap} label="Refund" action='/refund'/>}
                                 {checkPermission('Staff')&&<QuickActionButton icon={User} label="Staff" action='/staff'/>}
                                 {(checkPermission('Attendance') || checkPermission('Staff'))&&<QuickActionButton icon={CalendarCheck} label="Attendance" action='/attendance'/>}
+                                {(checkPermission('Salary') || checkPermission('Staff'))&&<QuickActionButton icon={IndianRupee} label="Salary" action='/salary'/>}
                                 {checkPermission('Setting')&&<QuickActionButton icon={Settings} label="Settings" action='/settings'/>}
                                 {checkPermission('Setting')&&<QuickActionButton icon={Clock} label="Shifts" action='/settings?tab=shifts'/>}
                                 {checkPermission('Setting')&&<QuickActionButton icon={Settings} label="Change Password" action='/change-password'/>}
@@ -1256,6 +1259,7 @@ const NotFoundPage = () => {
                     <Route path="/doctorledger" element={<DoctorLedgerPage />} />
                     <Route path="/staff" element={<Staff />} />
                     <Route path="/attendance" element={<AttendanceManagement />} />
+                    <Route path="/salary" element={<SalaryManagement />} />
                     <Route path="/refund" element={<RefundUser />} />
                     <Route path="/profile" element={<DoctorProfile />} />
                 </Routes>

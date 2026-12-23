@@ -75,11 +75,18 @@ const requestWithFallback = async (method, primaryPath, fallbackPath, dataOrPara
 };
 
 /**
- * 1. STAFF CHECK-IN
+ * 1. STAFF CHECK-IN (supports live and admin backdated / overnight check-in + optional check-out)
  * POST /attendance/check-in
- * Body: { doctor_id, staff_id, remarks }
+ * Body: { doctor_id, staff_id, check_in?, check_out?, shift_id?, remarks? }
  */
-export const checkInStaff = async ({ doctor_id, staff_id, remarks = '' }) => {
+export const checkInStaff = async ({
+  doctor_id,
+  staff_id,
+  check_in = null,
+  check_out = null,
+  shift_id = null,
+  remarks = '',
+}) => {
   const docId = doctor_id || getDoctorId();
   if (!docId) throw new Error('doctor_id is required');
   if (!staff_id) throw new Error('staff_id is required');
@@ -90,21 +97,73 @@ export const checkInStaff = async ({ doctor_id, staff_id, remarks = '' }) => {
     remarks: String(remarks || '').trim(),
   };
 
+  if (check_in && String(check_in).trim()) {
+    payload.check_in = String(check_in).trim();
+  }
+  if (check_out && String(check_out).trim()) {
+    payload.check_out = String(check_out).trim();
+  }
+  if (shift_id && String(shift_id).trim()) {
+    payload.shift_id = String(shift_id).trim();
+  }
+
   return await requestWithFallback('POST', '/attendance/check-in', '/check-in', payload);
 };
 
 /**
- * 2. STAFF CHECK-OUT
+ * 2. STAFF CHECK-OUT (supports live or admin-selected check_out ISO datetime)
  * PUT /attendance/check-out/<attendance_id>
+ * Body: { check_out?, remarks? }
  */
-export const checkOutStaff = async (attendanceId) => {
+export const checkOutStaff = async (attendanceId, { check_out = null, remarks = '' } = {}) => {
   if (!attendanceId) throw new Error('Invalid attendance_id');
+
+  const payload = {};
+  if (check_out && String(check_out).trim()) {
+    payload.check_out = String(check_out).trim();
+  }
+  if (remarks && String(remarks).trim()) {
+    payload.remarks = String(remarks).trim();
+  }
 
   return await requestWithFallback(
     'PUT',
     `/attendance/check-out/${encodeURIComponent(attendanceId)}`,
     `/check-out/${encodeURIComponent(attendanceId)}`,
-    {}
+    payload
+  );
+};
+
+/**
+ * 2B. ADMIN UPDATE ATTENDANCE RECORD
+ * PUT /attendance/update/<attendance_id>
+ * Body: { check_in?, check_out?, shift_id?, remarks? }
+ */
+export const updateAttendanceRecord = async (
+  attendanceId,
+  { check_in = null, check_out = null, shift_id = null, remarks = null } = {}
+) => {
+  if (!attendanceId) throw new Error('Invalid attendance_id');
+
+  const payload = {};
+  if (check_in && String(check_in).trim()) {
+    payload.check_in = String(check_in).trim();
+  }
+  if (check_out && String(check_out).trim()) {
+    payload.check_out = String(check_out).trim();
+  }
+  if (shift_id && String(shift_id).trim()) {
+    payload.shift_id = String(shift_id).trim();
+  }
+  if (remarks !== null && remarks !== undefined && String(remarks).trim() !== '') {
+    payload.remarks = String(remarks).trim();
+  }
+
+  return await requestWithFallback(
+    'PUT',
+    `/attendance/update/${encodeURIComponent(attendanceId)}`,
+    `/update/${encodeURIComponent(attendanceId)}`,
+    payload
   );
 };
 
@@ -315,6 +374,16 @@ export const fetchStaffMembers = async (doctorId) => {
     }
   } catch (err) {
     console.warn('Could not fetch staff via /attendance/staff-list, falling back:', err.message);
+  }
+
+  // Try new /get_staff_list/<docId> endpoint
+  try {
+    const listRes = await requestWithFallback('GET', `/get_staff_list/${encodeURIComponent(docId)}`, `/get_staff_list/${encodeURIComponent(docId)}`);
+    if (listRes && Array.isArray(listRes.data)) {
+      return listRes.data;
+    }
+  } catch (err) {
+    console.warn('Could not fetch staff via /get_staff_list, checking legacy routes:', err.message);
   }
 
   // Fallback to existing /staff/<docId>/
